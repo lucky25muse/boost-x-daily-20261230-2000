@@ -54,6 +54,13 @@ function main(): void {
   if (!Array.isArray(list) || list.length < 1 || list.length > MAX_POSTS) {
     reject(`posts should hold between 1 and ${MAX_POSTS} addresses`);
   }
+  // Blank or padded entries would slip past a looser reader; the
+  // address pattern already refuses them, and this names the fault.
+  list.forEach((entry, i) => {
+    if (typeof entry === 'string' && entry.trim() !== entry) {
+      reject(`post ${i + 1} has stray whitespace around it`);
+    }
+  });
   const ids = list.map(idOf);
   const distinct = new Set(ids.map((v) => v.toString()));
   if (distinct.size !== ids.length) reject('a post is listed twice');
