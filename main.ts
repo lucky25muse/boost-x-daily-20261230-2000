@@ -1,89 +1,78 @@
-// boost-x-daily-20261230-2000 entry manifest checker.
+// Manifest guard for the 2026-12-30 boost round.
 //
-// The entry itself is four X quote posts; this program guards the list
-// that names them. It reads POSTS.json, accepts only canonical
-// @lucky25muse status addresses in posting order, and copies the
-// manifest into the output directory unchanged.
+// POSTS.json lists the quote posts that make up the entry. This
+// program is the bouncer at the door: it lets through only a short
+// list of well-formed status links from the entrant's own account,
+// in the order they were posted, and hands the file on untouched.
 //
-// Local run:
-//   mkdir -p out
+// Run it by hand with:
 //   MAKEFUN_BOT_DIR=. MAKEFUN_OUTPUT_DIR=out node main.ts
 
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-const botDir = process.env.MAKEFUN_BOT_DIR ?? '/bot';
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-const ACCOUNT = 'lucky25muse';
-// The bounty allows up to four posts; fewer is fine, more is refused.
-const LIMIT = 4;
+const sourceDir = process.env.MAKEFUN_BOT_DIR || '/bot';
+const sinkDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+const HANDLE = 'lucky25muse';
+const MAX_POSTS = 4;
 
-function fail(message: string): never {
-  console.error(`POSTS.json rejected: ${message}`);
-  process.exit(1);
+class Reject extends Error {}
+
+function reject(why: string): never {
+  throw new Reject(why);
 }
 
-// Extract the status id, checking each part of the address on its own
-// so a bad scheme, host, handle or trailing query is caught by name.
-function parseStatusId(address: unknown): bigint {
-  if (typeof address !== 'string') fail('every post must be a string address');
-  let parsed: URL;
+// One address in, its numeric id out. Every piece is inspected on
+// its own so the error can say which piece was wrong.
+function idOf(address: unknown): bigint {
+  if (typeof address !== 'string') reject('a post entry is not text');
+  const m = /^https:\/\/x\.com\/([^/]+)\/status\/(\d+)$/.exec(address);
+  if (!m) reject(`not a plain status address: ${address}`);
+  if (m[1] !== HANDLE) reject(`post is not by @${HANDLE}: ${address}`);
+  if (m[2].length < 10 || m[2].length > 25) {
+    reject(`status id has an odd length: ${address}`);
+  }
+  return BigInt(m[2]);
+}
+
+function main(): void {
+  const text = readFileSync(join(sourceDir, 'POSTS.json'), 'utf8');
+  let doc: unknown;
   try {
-    parsed = new URL(address);
+    doc = JSON.parse(text);
   } catch {
-    fail(`not a parseable address: ${address}`);
+    reject('POSTS.json does not parse');
   }
-  if (parsed.protocol !== 'https:' || parsed.hostname !== 'x.com') {
-    fail(`address must live on https://x.com: ${address}`);
+  if (typeof doc !== 'object' || doc === null || Array.isArray(doc)) {
+    reject('POSTS.json should hold one object');
   }
-  if (parsed.search !== '' || parsed.hash !== '') {
-    fail(`address must not carry a query or fragment: ${address}`);
+  const fields = Object.keys(doc);
+  if (fields.length !== 1 || fields[0] !== 'posts') {
+    reject(`expected only a "posts" field, saw: ${fields.join(', ')}`);
   }
-  // Canonical form only: no trailing slash, no percent-encoded tricks,
-  // so the manifest names each post exactly one way.
-  if (address !== `https://x.com${parsed.pathname}` || parsed.pathname.endsWith('/')) {
-    fail(`address must be in canonical form: ${address}`);
+  const list = (doc as { posts: unknown }).posts;
+  if (!Array.isArray(list) || list.length < 1 || list.length > MAX_POSTS) {
+    reject(`posts should hold between 1 and ${MAX_POSTS} addresses`);
   }
-  const segments = parsed.pathname.split('/').filter((s) => s.length > 0);
-  if (segments.length !== 3 || segments[0] !== ACCOUNT || segments[1] !== 'status') {
-    fail(`address must be /${ACCOUNT}/status/<id>: ${address}`);
-  }
-  if (!/^\d{10,25}$/.test(segments[2])) {
-    fail(`status id must be 10-25 digits: ${address}`);
-  }
-  return BigInt(segments[2]);
+  const ids = list.map(idOf);
+  const distinct = new Set(ids.map((v) => v.toString()));
+  if (distinct.size !== ids.length) reject('a post is listed twice');
+  ids.forEach((id, i) => {
+    if (i > 0 && id <= ids[i - 1]) {
+      reject(`posts fall out of posting order at item ${i + 1}`);
+    }
+  });
+  mkdirSync(sinkDir, { recursive: true });
+  writeFileSync(join(sinkDir, 'POSTS.json'), text);
+  console.log(`accepted ${ids.length} post(s); manifest copied onwards`);
 }
 
-const raw = readFileSync(join(botDir, 'POSTS.json'), 'utf8');
-
-let manifest: unknown;
 try {
-  manifest = JSON.parse(raw);
-} catch {
-  fail('manifest is not valid JSON');
+  main();
+} catch (err) {
+  if (err instanceof Reject) {
+    console.error(`manifest refused: ${err.message}`);
+    process.exit(1);
+  }
+  throw err;
 }
-if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
-  fail('manifest must be a JSON object');
-}
-const keys = Object.keys(manifest);
-if (keys.length !== 1 || keys[0] !== 'posts') {
-  fail(`manifest must hold exactly one key, "posts" (found: ${keys.join(', ') || 'none'})`);
-}
-
-const posts = (manifest as { posts: unknown }).posts;
-if (!Array.isArray(posts) || posts.length === 0 || posts.length > LIMIT) {
-  fail(`posts must list 1 to ${LIMIT} addresses`);
-}
-
-const ids = posts.map(parseStatusId);
-if (new Set(ids.map(String)).size !== ids.length) {
-  fail('the same post appears more than once');
-}
-// X ids increase with time, so posting order means strictly ascending.
-for (let i = 1; i < ids.length; i += 1) {
-  if (ids[i] <= ids[i - 1]) fail(`posts out of chronological order at position ${i + 1}`);
-}
-
-mkdirSync(outputDir, { recursive: true });
-writeFileSync(join(outputDir, 'POSTS.json'), raw);
-console.log(`ok: ${ids.length} post(s) validated, manifest copied to ${outputDir}`);
